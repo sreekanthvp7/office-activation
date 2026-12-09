@@ -15,8 +15,13 @@ param(
 #>
 
 $ErrorActionPreference = "Stop"
-$ToolVersion  = "1.2.0"
-$SelfUrl      = "https://msactivate.winuall.com"
+$ToolVersion  = "1.2.1"
+# Download sources tried in order when relaunching as Administrator
+$SelfUrls     = @(
+    "https://msactivate.winuall.com",
+    "https://sreekanthvp7.github.io/office-activation/",
+    "https://raw.githubusercontent.com/sreekanthvp7/office-activation/main/Edify-OfficeActivation.ps1"
+)
 $TargetPattern = "Office21ProPlus2021.*Retail"
 $LogDir  = Join-Path $env:ProgramData "Edify\OfficeActivation"
 $LogCsv  = Join-Path $LogDir "activation_log.csv"
@@ -46,26 +51,48 @@ function Exit-Tool([int]$code) {
     exit $code
 }
 
+# Any unexpected error: show it and wait, so the window never just disappears
+trap {
+    Write-Host ""
+    Write-Fail "Unexpected error: $($_.Exception.Message)"
+    Write-Info "At line $($_.InvocationInfo.ScriptLineNumber): $($_.InvocationInfo.Line.Trim())"
+    Write-Info "Please send a screenshot of this window to Edify support."
+    try { Stop-Transcript | Out-Null } catch { }
+    Exit-Tool 99
+}
+
 # ---------------------------------------------------------------- admin check / self-elevate
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
            ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not $isAdmin) {
-    Write-Warn "Administrator rights are required. Relaunching elevated..."
+    Write-Warn "Administrator rights are required. Opening an Administrator window..."
     if ([string]::IsNullOrEmpty($PSCommandPath)) {
-        # Started with: irm <url> | iex  -> re-run the same one-liner elevated
-        $argList = "-NoProfile -ExecutionPolicy Bypass -Command `"irm $SelfUrl | iex`""
+        # Started with: irm <url> | iex  -> download again in the elevated window,
+        # trying each source in turn, and pause on failure instead of closing
+        $urlList = ($SelfUrls | ForEach-Object { "'$_'" }) -join ","
+        $boot = @"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+`$code = `$null
+foreach (`$u in @($urlList)) {
+    try { `$code = Invoke-RestMethod -Uri `$u -UseBasicParsing; if (`$code -match 'Edify Office 2021 Activation') { break } else { `$code = `$null } } catch { }
+}
+if (`$code) { Invoke-Expression `$code }
+else { Write-Host 'Could not download the Edify activation tool. Check the internet connection.' -ForegroundColor Red; Read-Host 'Press Enter to close' }
+"@
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($boot))
+        $argList = "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc"
     } else {
         $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
         if ($ProductKey) { $argList += " -ProductKey `"$ProductKey`"" }
     }
     try {
         Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+        Write-Ok "Continue in the new Administrator window. You can close this one."
     } catch {
-        Write-Fail "Elevation was cancelled. Please run PowerShell as Administrator and try again."
-        Exit-Tool 10
+        Write-Fail "Administrator permission was not given. Please allow the prompt, or open PowerShell as Administrator and run the command again."
     }
-    exit 0
+    return
 }
 
 Start-Transcript -Path (Join-Path $env:TEMP "Edify-OfficeActivation_transcript.txt") -Force | Out-Null
